@@ -5,6 +5,18 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本（SemVer）](https://semver.org/lang/zh-CN/)。
 
+## [1.1.2] - 2026-11-29
+
+第二轮排查确立的 3 个确定缺陷（issue #10–#12，2026-11-21）全部修复。
+核心是「幽灵身体 → 名牌泄漏」这条因果链的根治：Citizens build 4269 的 despawn
+不持久化"别再复活"，保留注册项的幽灵身体每次启动/区块重载必然回归。
+
+### Fixed
+
+- 幽灵身体根治（#10）：铃铛态/收纳态女仆的 Citizens 注册项改为 `npc.destroy()` 销毁而非保留——despawn 无法阻止 Citizens 按存档复活（`Spawned` trait 无 save/load，启动无条件重建注册表 NPC）。死亡结算后 2t、收纳时、常驻兜底任务三条路径改走销毁；复活/释放由 `placeAt` 按需重建 NPC，`revive` 不再依赖注册表查旧 NPC。**升级即自愈**：老数据里残留的幽灵注册项会在更新后第一次启动被兜底任务销毁，无需手工清理。
+- 孤儿名牌可回收（#12）：名牌生成时打 PDC 标记（`catmaid:nametag` + `catmaid:nametag_maid` 归属）；每 40 tick 错峰世界层 sweep 回收账外名牌（每轮 8 区块推进，不误伤他牌 TextDisplay）；`remove`/对账实体查找未命中时保留表项重试（100 轮上限）而非立即丢账；重建名牌前先杀旧 UUID 堵住"覆盖即泄漏"。跟踪表与实体脱钩后不再产生永久游离名牌。
+- 行为 tick 与右键交互补拦收纳态（#11）：`BehaviorManager.tick` 与 `MaidInteractListener.onNpcRightClick` 补 `isStored()` 过滤（api-facts 18.3 当初只挡了铃铛态同款洞）——收纳期间幽灵身体不再被跟随/干活/涨好感/瞬移到主人身边，也不能被右键开菜单或喂食。
+
 ## [1.1.1] - 2026-11-16
 
 首轮只读排查（2026-11-15）确立的 9 个确定缺陷（issue #1–#9）全部修复。
