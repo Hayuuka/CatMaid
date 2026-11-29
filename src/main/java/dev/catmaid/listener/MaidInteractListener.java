@@ -61,7 +61,9 @@ public final class MaidInteractListener implements Listener {
     public void onNpcRightClick(NPCRightClickEvent event) {
         // 先按 NPC id 反查：没有任何 Maid 认领的 NPC（Citizens 自建、别的插件建的）直接放行
         Maid maid = maidManager.byNpcId(event.getNPC().getId()).orElse(null);
-        if (maid == null || !maid.isAlive()) {
+        // 收纳态也要拦（issue #11）：她的幽灵身体被 Citizens 复活时仍可被右键开菜单/喂食，
+        // 但她本人还在魂符里——交互等于对着一张纸开菜单
+        if (maid == null || !maid.isAlive() || maid.isStored()) {
             return;
         }
         Player player = event.getClicker();
