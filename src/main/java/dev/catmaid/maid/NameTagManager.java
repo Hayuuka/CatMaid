@@ -3,12 +3,16 @@ package dev.catmaid.maid;
 import dev.catmaid.util.Messages;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.Location;
+import org.bukkit.NamespacedKey;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
+import org.bukkit.World;
 import org.bukkit.entity.TextDisplay;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.util.Transformation;
 import org.joml.AxisAngle4f;
@@ -40,14 +44,24 @@ public final class NameTagManager {
     private static final int STAGGER = 5;
     /** 主人名重比对周期：ticker/STAGGER 每 5 tick 进 1，对 40 取模 → 每只女仆每 200 tick（10 秒）比对一次。 */
     private static final int OWNER_RECHECK_ROUNDS = 40;
+    /** remove/对账时实体查找未命中的重试上限（轮）：超过才丢账。每轮 = 一次 tick 处理该女仆。 */
+    private static final int REMOVE_RETRY_LIMIT = 100;
 
     private final Plugin plugin;
     private final boolean enabled;
     private final float scale;
     private final double height;
 
+    /** 名牌 PDC 标记（issue #12）：识别"这是本插件的名牌"——世界层对账 sweep 靠它区分
+     *  自己的名牌与服务器里其他 TextDisplay。 */
+    private final NamespacedKey tagKey;
+    /** 名牌归属 PDC 标记（issue #12）：maidId → sweep 才知道游离名牌是谁的、该不该杀。 */
+    private final NamespacedKey maidKey;
     /** maidId → TextDisplay 的实体 UUID。 */
     private final Map<UUID, UUID> displays = new HashMap<>();
+    /** maidId → remove 时实体查找失败的连续轮数（issue #12）：未命中不丢账，N 轮后才放弃——
+     *  区块卸载窗口/respawn 竞态里 Bukkit.getEntity 短暂查不到，立即丢账等于永久泄漏。 */
+    private final Map<UUID, Integer> removeRetries = new HashMap<>();
     /** maidId → 上次写进名牌的好感等级：等级变了才重设文本，免得每 tick 刷一遍组件。 */
     private final Map<UUID, Integer> renderedLevels = new HashMap<>();
     /** maidId → 上次写进名牌的主人名：主人改名要跟着刷，但每 tick 查 OfflinePlayer 太重（issue #9）。 */
@@ -62,6 +76,8 @@ public final class NameTagManager {
         this.enabled = config.getBoolean("nametag.enabled", true);
         this.scale = (float) config.getDouble("nametag.scale", 0.8);
         this.height = config.getDouble("nametag.height", 0.35);
+        this.tagKey = new NamespacedKey(plugin, "nametag");
+        this.maidKey = new NamespacedKey(plugin, "nametag_maid");
     }
 
     public boolean enabled() {
@@ -83,7 +99,55 @@ public final class NameTagManager {
             return;
         }
         plugin.getServer().getScheduler().runTaskTimer(plugin, () -> tick(source.get()), 1L, 1L);
+        // #12：世界层对账兜底（每 40 tick 一轮）——跟踪表与实体脱钩后的最后回收路径。
+        // 扫描量控制：每轮只看各已加载世界的 8 个错峰推进的区块，带 catmaid:nametag 标记
+        // 但不在 displays 表内（或 maidId 查无此人）的 TextDisplay 一律回收
+        plugin.getServer().getScheduler().runTaskTimer(plugin, this::sweepOrphanDisplays, 40L, 40L);
     }
+
+    /**
+     * 世界层对账 sweep（issue #12）：跟踪表之外游离名牌的最后回收手段。
+     *
+     * <p>产生游离的窗口无法枚举穷尽（区块卸载、respawn 竞态、传送失败重试……），与其逐个堵，
+     * 不如定期按 PDC 标记对账：名牌生成时都写了 {@code catmaid:nametag} + {@code catmaid:nametag_maid}，
+     * sweep 只杀"带标记但账上没有（或 maidId 已不存在）"的实体，不会误伤其他插件的 TextDisplay。
+     * 用 maidId 判断归属而不是 UUID：同一女仆重建名牌后旧 UUID 换了，但归属没变。
+     */
+    private void sweepOrphanDisplays() {
+        List<World> worlds = plugin.getServer().getWorlds();
+        if (worlds.isEmpty()) {
+            return;
+        }
+        // 错峰推进：每轮偏移 +8，避免固定只扫同一批区块
+        int offset = (sweepCursor++) * 8;
+        for (World world : worlds) {
+            Chunk[] loaded = world.getLoadedChunks();
+            if (loaded.length == 0) {
+                continue;
+            }
+            for (int i = 0; i < 8; i++) {
+                Chunk chunk = loaded[(offset + i) % loaded.length];
+                for (Entity entity : chunk.getEntities()) {
+                    if (!(entity instanceof TextDisplay display) || !display.isValid()) {
+                        continue;
+                    }
+                    var pdc = display.getPersistentDataContainer();
+                    if (!pdc.has(tagKey, PersistentDataType.BYTE)) {
+                        continue; // 不是本插件的名牌
+                    }
+                    String maidIdStr = pdc.get(maidKey, PersistentDataType.STRING);
+                    UUID trackedMaid = maidIdStr == null ? null : UUID.fromString(maidIdStr);
+                    // 账上还认它（同一女仆的现役名牌）→ 留着；查无此人或账已丢 → 回收
+                    UUID tracked = trackedMaid == null ? null : displays.get(trackedMaid);
+                    if (tracked != null && tracked.equals(entity.getUniqueId())) {
+                        continue;
+                    }
+                    display.remove();
+                }
+            }
+        }
+    }
+    private int sweepCursor;
 
     /** 由全局任务每 tick 调用；内部按 {@code npcId % STAGGER} 错峰。 */
     public void tick(Collection<Maid> maids) {
@@ -116,11 +180,21 @@ public final class NameTagManager {
         }
         TextDisplay display = find(maid);
         if (display == null || !display.isValid()) {
+            // #12：重建前先对账——旧 UUID 若还能命中实体（isValid 为 false 的窗口期），先杀掉再
+            // 覆盖，否则旧名牌就此游离，任何代码都无法再定位它
+            UUID stale = displays.get(maid.getId());
+            if (stale != null) {
+                Entity staleEntity = Bukkit.getEntity(stale);
+                if (staleEntity != null) {
+                    staleEntity.remove();
+                }
+            }
             display = spawn(maid, entity);
             if (display == null) {
                 return;
             }
             displays.put(maid.getId(), display.getUniqueId());
+            removeRetries.remove(maid.getId());
             renderedLevels.put(maid.getId(), level(maid));
             renderedOwners.put(maid.getId(), ownerName(maid));
             // P11：名牌是新实体，通知可见性管理器对 opt-out 玩家补 hide
@@ -155,6 +229,10 @@ public final class NameTagManager {
         }
         return loc.getWorld().spawn(loc, TextDisplay.class, display -> {
             display.setPersistent(false); // 不落盘，避免重启后残留孤儿名牌
+            // #12：打 PDC 标记——识别与归属一步到位，世界层对账 sweep 靠它认出游离名牌
+            display.getPersistentDataContainer().set(tagKey, PersistentDataType.BYTE, (byte) 1);
+            display.getPersistentDataContainer().set(maidKey, PersistentDataType.STRING,
+                    maid.getId().toString());
             display.setBillboard(Display.Billboard.CENTER);
             display.setSeeThrough(true);
             display.setShadowed(true);
@@ -183,13 +261,24 @@ public final class NameTagManager {
     public void remove(Maid maid) {
         renderedLevels.remove(maid.getId());
         renderedOwners.remove(maid.getId());
-        UUID displayId = displays.remove(maid.getId());
+        UUID displayId = displays.get(maid.getId());
         if (displayId == null) {
             return;
         }
         Entity entity = Bukkit.getEntity(displayId);
         if (entity != null) {
             entity.remove();
+            displays.remove(maid.getId());
+            removeRetries.remove(maid.getId());
+            return;
+        }
+        // #12：查找未命中（区块卸载窗口/respawn 竞态）不丢账——账一丢实体就永久游离。
+        // 保留表项交给下一轮 removeOrphans 重试，连续 N 轮仍找不到才认输（此时实体多半
+        // 真没了，或者由 sweep 的世界层对账兜底回收）
+        int retries = removeRetries.merge(maid.getId(), 1, Integer::sum);
+        if (retries >= REMOVE_RETRY_LIMIT) {
+            displays.remove(maid.getId());
+            removeRetries.remove(maid.getId());
         }
     }
 
@@ -201,6 +290,7 @@ public final class NameTagManager {
             }
         }
         displays.clear();
+        removeRetries.clear();
         renderedLevels.clear();
         renderedOwners.clear();
     }
@@ -215,8 +305,17 @@ public final class NameTagManager {
             Entity entity = Bukkit.getEntity(entry.getValue());
             if (entity != null) {
                 entity.remove();
+                it.remove();
+                removeRetries.remove(entry.getKey());
+                continue;
             }
-            it.remove();
+            // #12：与 remove() 同理——实体暂时查不到不等于没了，保留表项等下一轮，
+            // 超过重试上限才丢账（丢账后的实体由 sweep 按 PDC 标记回收）
+            int retries = removeRetries.merge(entry.getKey(), 1, Integer::sum);
+            if (retries >= REMOVE_RETRY_LIMIT) {
+                it.remove();
+                removeRetries.remove(entry.getKey());
+            }
         }
     }
 
