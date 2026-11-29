@@ -69,6 +69,8 @@ public final class MaidManager {
         for (Maid maid : repository.loadAll()) {
             maid.setMaxHealth(maxHealth());
             maids.put(maid.getId(), maid);
+            // #10：铃铛/收纳态的女仆 NPC 已被销毁（不再依赖 Citizens 注册表），不进恢复队列；
+            // 活着的等 Citizens 就绪后恢复。placeAt 会在复活/释放时按需重建 NPC。
             if (maid.isAlive() && !maid.isStored()) {
                 awaitingNpc.add(maid.getId());
             }
@@ -121,14 +123,14 @@ public final class MaidManager {
     }
 
     /**
-     * 把"不该有实体"的女仆残留实体收掉：铃铛态（alive=false）与收纳态（stored=true）。
+     * 兜底任务（常驻 5 秒一轮，issue #1）：把"不该有实体"的女仆的 Citizens 注册项销毁掉。
      *
-     * <p>死亡/收纳时 Citizens 会自己 despawn 一次，但只要存档里带 "spawned" 状态，重启后它又会
-     * 把实体建回来。**为什么由常驻低频任务驱动、不塞进启动恢复轮询**（issue #1）：恢复轮询在
-     * awaitingNpc 清空的那一刻就自我取消，往往早于 Citizens 异步载入 NPC——它按存档复活出来的
-     * 幽灵身体会错过那唯一一次回收机会，整场留在世界里（收纳态的还会被挂上名牌、被行为 tick
-     * 推着走）。本方法幂等（未 spawn 的直接跳过），5 秒一轮的成本只是遍历内存表加几次注册表
-     * 查询，顺带兜住运行期任何"不该有实体的女仆被 spawn 出来"的路径。
+     * <p>#10 根治：Citizens API 的 despawn <b>不持久化</b>"别再复活她"（build 4269 的
+     * {@code Spawned} trait 没有 save/load，启动载入无条件按存档位置复活注册表 NPC），所以
+     * "despawn 保留注册"策略下幽灵身体每次启动/区块重载都会回来，兜底任务只能无限压制。
+     * 唯一可靠的出口是 {@code npc.destroy()}——注册项没了，Citizens 就再也不会重建她。
+     * 本方法幂等（注册项已销毁的直接跳过），顺带兜住运行期任何"不该有实体的女仆被 spawn
+     * 出来"的路径；复活/释放时由 {@link #placeAt} 按需重建 NPC。
      */
     public void despawnHiddenNpcs() {
         for (Maid maid : maids.values()) {
@@ -136,12 +138,14 @@ public final class MaidManager {
                 continue;
             }
             NPC npc = CitizensAPI.getNPCRegistry().getById(maid.getNpcId());
-            if (npc == null || !npc.isSpawned()) {
+            if (npc == null) {
                 continue;
             }
-            npc.despawn();
-            logger.info("已收起" + (maid.isStored() ? "收纳态" : "铃铛态") + "女仆 "
-                    + maid.getName() + " 的残留实体（NPC " + npc.getId() + "）");
+            boolean wasSpawned = npc.isSpawned();
+            npc.destroy();
+            logger.info("已销毁" + (maid.isStored() ? "收纳态" : "铃铛态") + "女仆 "
+                    + maid.getName() + " 的 NPC 注册项" + (wasSpawned ? "（含幽灵实体）" : "")
+                    + "（NPC " + npc.getId() + "），防止 Citizens 复活");
         }
     }
 
@@ -215,11 +219,7 @@ public final class MaidManager {
         maid.setAlive(true);
         maid.setMaxHealth(maxHealth());
 
-        NPC npc = CitizensAPI.getNPCRegistry().createNPC(EntityType.PLAYER, maid.getName());
-        npc.setProtected(false);
-        maid.setNpcId(npc.getId());
-        MaidTrait trait = npc.getOrAddTrait(MaidTrait.class);
-        trait.bind(maid);
+        NPC npc = createNpc(maid);
 
         MaidSummonEvent event = new MaidSummonEvent(owner, resolvedModel, spawn);
         Bukkit.getPluginManager().callEvent(event);
@@ -269,6 +269,9 @@ public final class MaidManager {
         if (npc.isSpawned()) {
             npc.despawn();
         }
+        // #10：销毁注册项而不是保留——despawn 不持久化 spawned 状态，保留注册的 NPC
+        // 每次启动/区块重载都会被 Citizens 复活成幽灵身体。释放时由 placeAt 重建。
+        destroyNpc(maid);
         maid.setStored(true);
         // 收进魂符等于离开这个世界：坐下状态与战斗目标都不该留到下次放出来
         maid.setSitting(false);
@@ -302,9 +305,14 @@ public final class MaidManager {
      * （api-facts 20.9-A5）。调用方负责先把她标成 alive / stored=false。
      */
     public boolean placeAt(Maid maid, Location loc) {
-        NPC npc = maid.npc();
-        if (npc == null || loc == null || loc.getWorld() == null) {
+        if (loc == null || loc.getWorld() == null) {
             return false;
+        }
+        // #10：铃铛复活/魂符释放时 NPC 注册项可能已被销毁（destroy 策略），这里按需重建——
+        // 重建路径已存在（recreate），trait 的 maidId 反查也在，不需要 Citizens 存档里留旧 NPC
+        NPC npc = maid.npc();
+        if (npc == null) {
+            npc = recreate(maid);
         }
         npc.getOrAddTrait(MaidTrait.class).bind(maid);
         if (npc.isSpawned()) {
@@ -402,9 +410,27 @@ public final class MaidManager {
 
     private NPC recreate(Maid maid) {
         logger.warning("女仆 " + maid.getName() + " 的 NPC 已丢失，正在重建");
+        return createNpc(maid);
+    }
+
+    /** #10：销毁 Citizens 注册项并抹掉 npcId。铃铛态/收纳态女仆不该在注册表里留注册项——
+     * despawn 无法阻止 Citizens 按存档复活，destroy 才是唯一可靠出口。
+     * 供死亡监听器在结算结束后调用（public：MaidDamageListener 的延迟兜底）。 */
+    public void destroyNpc(Maid maid) {
+        NPC npc = CitizensAPI.getNPCRegistry().getById(maid.getNpcId());
+        if (npc != null) {
+            npc.destroy();
+        }
+        maid.setNpcId(-1);
+    }
+
+    /** 新建 NPC 注册项并绑定 maidId trait（召唤与重建共用）。 */
+    private NPC createNpc(Maid maid) {
         NPC npc = CitizensAPI.getNPCRegistry().createNPC(EntityType.PLAYER, maid.getName());
         npc.setProtected(false);
         maid.setNpcId(npc.getId());
+        MaidTrait trait = npc.getOrAddTrait(MaidTrait.class);
+        trait.bind(maid);
         return npc;
     }
 

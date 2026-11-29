@@ -123,12 +123,8 @@ public final class TalismanListener implements Listener {
                     "amount", String.valueOf(cost.amount())));
             return;
         }
-        NPC npc = CitizensAPI.getNPCRegistry().getById(maid.getNpcId());
-        if (npc == null) {
-            Messages.send(player, "revive-npc-missing", Map.of("name", maid.getName()));
-            return;
-        }
-
+        // #10：NPC 注册项在死亡时已被销毁（destroy 策略，防 Citizens 复活幽灵身体），
+        // 这里不再按 npcId 查注册表，placeAt 会按需重建
         Location target = beside(player);
         maid.setAlive(true);
         maid.setSitting(false);
